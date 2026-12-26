@@ -1,6 +1,6 @@
 import {createWebWallpaper} from './wallpaper.js';
 const native=!!document.querySelector('meta[name=kuakua-native]');
-const origin='https://yobsaopeelfcmwyozmju.supabase.co/functions/v1/kuakua';
+const origins=['https://yobsaopeelfcmwyozmju.supabase.co/functions/v1/kuakua','https://yobsaopeelfcmwyozmju.functions.supabase.co/kuakua'];
 const KEY='kuakua.pwa.supabase.token.v1',PENDING_KEY='kuakua.pwa.supabase.pending-registration.v1';
 const fromLink=/^#invite=(KK-[A-F0-9]{20})$/i.exec(location.hash)?.[1]?.toUpperCase()||'';
 let lastInvite='',connectionStatus='',networkTesting=false;
@@ -58,7 +58,7 @@ let toastTimer;function flash(t){clearTimeout(toastTimer);toast.textContent=t;to
 function error(t){const e=document.querySelector('#form-error');if(e){e.textContent=t;e.hidden=false}else flash(t)}
 function remember(t){if(t!==token)stateFetchedAt=0;token=t;try{if(t)localStorage.setItem(KEY,t);else localStorage.removeItem(KEY)}catch{flash('无法保存账号，关闭应用可能丢失账号。')}}
 let transportId=0;
-function nativeRequest(bridge,path,data,secret,timeoutMs=28000,pollMs=100){
+function nativeRequest(bridge,path,data,secret,timeoutMs=28000,pollMs=100,route=0){
  return new Promise((resolve,reject)=>{
   const id=String(++transportId),deadline=Date.now()+timeoutMs;
   const cancel=()=>{try{bridge.cancelResponse(id)}catch{}};
@@ -74,22 +74,56 @@ function nativeRequest(bridge,path,data,secret,timeoutMs=28000,pollMs=100){
    }catch{cancel();reject(Error('无法读取安卓网络响应。'));return}
    setTimeout(poll,pollMs);
   };
-  try{if(!bridge.request(id,path,data===undefined?'GET':'POST',secret||'',data===undefined?'':JSON.stringify(data)))throw Error();poll()}
+  try{if(!bridge.request(id,path,data===undefined?'GET':'POST',secret||'',data===undefined?'':JSON.stringify(data),String(route)))throw Error();poll()}
   catch{cancel();reject(Error('无法启动网络请求。'))}
  });
 }
-async function requestApi(path,data,secret){
+// Only these two verified TLS domains, both serving the same project, may receive credentials.
+const ROUTE_KEY='kuakua.api-route.v1';
+let preferredRoute=0,routeReady=false;
+try{if(localStorage.getItem(ROUTE_KEY)==='1')preferredRoute=1}catch{}
+function chooseRoute(route){preferredRoute=route;routeReady=true;try{localStorage.setItem(ROUTE_KEY,String(route))}catch{}}
+async function requestOnce(path,data,secret,route,timeoutMs){
  if(native&&window.KuakuaTransport&&typeof window.KuakuaTransport.takeResponse==='function'){
-  return nativeRequest(window.KuakuaTransport,path,data,secret);
+  return nativeRequest(window.KuakuaTransport,path,data,secret,timeoutMs,100,route);
  }
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
- try{const r=await fetch(origin+'/api/'+path+'?forceFunctionRegion=ap-northeast-1',{method:data===undefined?'GET':'POST',headers:{...(secret?{Authorization:'Bearer '+secret}:{}),...(data===undefined?{}:{'Content-Type':'application/json'})},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin',cache:'no-store',signal:controller.signal});return {status:r.status,text:await r.text()}}catch(e){throw Error(e.name==='AbortError'?'服务器连接超时，请重试。':'无法连接夸夸服务器。可点击连接测试确认网络。')}finally{clearTimeout(timer)}
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
+ try{const r=await fetch(origins[route]+'/api/'+path+'?forceFunctionRegion=ap-northeast-1',{method:data===undefined?'GET':'POST',headers:{...(secret?{Authorization:'Bearer '+secret}:{}),...(data===undefined?{}:{'Content-Type':'application/json'})},body:data===undefined?undefined:JSON.stringify(data),credentials:'omit',redirect:'error',cache:'no-store',signal:controller.signal});return {status:r.status,text:await r.text()}}catch(e){throw Error(e.name==='AbortError'?'服务器连接超时，请重试。':'无法连接夸夸服务器。')}finally{clearTimeout(timer)}
+}
+async function readViaAvailableRoute(path,secret){
+ const first=preferredRoute;
+ for(const route of [first,1-first]){
+  try{
+   const r=await requestOnce(path,undefined,secret,route,route===first?10000:22000);
+   // A valid application response is not a network failure. Never retry an authorization rejection.
+   if(r.status>=500||r.status===408)throw Error('服务器暂时不可用。');
+   JSON.parse(r.text);
+   if(r.status>=200&&r.status<300)chooseRoute(route);
+   return r;
+  }catch(e){routeReady=false;if(route!==first)throw Error('两个服务器入口都连接失败，请稍后重试。')}
+ }
+}
+async function requestApi(path,data,secret){
+ if(data===undefined)return readViaAvailableRoute(path,path==='health'?'':secret);
+ // Establish a working route before sending a write if none has been confirmed.
+ if(!routeReady){const r=await readViaAvailableRoute('health','');if(r.status!==200||!JSON.parse(r.text).ok)throw Error('服务器暂时不可用，操作尚未发送。')}
+ const route=preferredRoute;
+ try{
+  const r=await requestOnce(path,data,secret,route,28000);
+  // A lost write response can be ambiguous: never resend automatically.
+  if(r.status>=500||r.status===408)throw Error('write result unknown');
+  JSON.parse(r.text);
+  return r;
+ }catch(e){
+  preferredRoute=1-route;routeReady=false;
+  throw Error(path==='register'?'注册结果暂未确认，请用原邀请码重试。':'操作结果暂未确认，请先刷新核对，避免重复发送。');
+ }
 }
 async function api(path,data){
  const secret=token;
  let res=await requestApi(path,data,secret);
  let out;try{out=JSON.parse(res.text)}catch{throw Error('服务器返回数据异常，请稍后重试。')}
- if(res.status<200||res.status>=300){if(res.status===401&&path!=='register'&&!path.startsWith('admin/')){remember('');s=null;render(true)}throw Error(out.error||'操作未完成，请重试。')}return out;
+ if(res.status<200||res.status>=300){if(res.status===401&&out.error==='账号已退出或停用。'&&path!=='register'&&!path.startsWith('admin/')){remember('');s=null;render(true)}throw Error(out.error||'操作未完成，请重试。')}return out;
 }
 let stateFetch=null,stateFetchedAt=0;
 async function refresh(force=false){
@@ -173,7 +207,7 @@ app.addEventListener('click',async e=>{const b=e.target.closest('[data-action]')
   if(networkTesting)return;networkTesting=true;b.disabled=true;b.textContent='正在检测…';
   const msg=t=>{connectionStatus=t;const node=document.getElementById('connection-status');if(node)node.textContent=t};
   msg('正在连接服务器，请稍等…');
-  try{const r=await api('health');msg(r.ok?'连接成功：服务器在线。':'服务器状态异常。')}
+  try{const r=await api('health');msg(r.ok?(preferredRoute===1?'连接成功：已使用备用入口。':'连接成功：服务器在线。'):'服务器状态异常。')}
   catch(err){msg(err.message)}
   finally{networkTesting=false;if(b.isConnected){b.disabled=false;b.textContent='连接测试'}}return
  }

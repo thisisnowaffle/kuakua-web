@@ -1,4 +1,4 @@
-const CACHE='kuakua-web-shell-044-v1';
+const CACHE='kuakua-web-shell-045-v1';
 const SHELL=['./','./index.html','./style.css','./live.js','./wallpaper.js','./manifest.webmanifest','./icons/icon-192.png','./icons/icon-512.png','./icons/icon-maskable.png','./icons/apple-touch-icon.png'];
 const urls=new Set(SHELL.map(p=>new URL(p,self.registration.scope).href));
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL)).then(()=>self.skipWaiting())));
